@@ -21,7 +21,7 @@ export async function GET(request: Request) {
   const db = await getDb();
   const items = await db
     .collection("printRequests")
-    .find(filter, { projection: { "file.url": 0 } })
+    .find(filter, { projection: { "file.url": 0, "backFile.url": 0 } })
     .sort({ createdAt: -1 })
     .limit(200)
     .toArray();

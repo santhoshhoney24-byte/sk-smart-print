@@ -30,15 +30,16 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return Response.json({ error: "Please check the form and try again." }, { status: 400 });
   }
-  const { customer, file, options } = parsed.data;
+  const { customer, file, backFile, options } = parsed.data;
+  const files = backFile ? [file, backFile] : [file];
 
   // Only accept files that were uploaded to our Vercel Blob store.
-  if (!new URL(file.url).hostname.endsWith(".blob.vercel-storage.com")) {
+  if (files.some((f) => !new URL(f.url).hostname.endsWith(".blob.vercel-storage.com"))) {
     return Response.json({ error: "Invalid file URL" }, { status: 400 });
   }
 
   const db = await getDb();
-  const discard = () => del(file.url).catch(() => {});
+  const discard = () => del(files.map((f) => f.url)).catch(() => {});
 
   const intake = await getIntake(db);
   if (intake.paused) {
@@ -73,19 +74,27 @@ export async function POST(request: Request) {
   // Don't trust the sizes the browser reports: ask the storage what's really there.
   let real;
   try {
-    real = await head(file.url);
+    real = await Promise.all(files.map((f) => head(f.url)));
   } catch {
     return Response.json({ error: "Uploaded file not found. Please upload it again." }, { status: 400 });
   }
   if (
-    real.size > MAX_FILE_BYTES ||
-    !(ACCEPTED_TYPES as readonly string[]).includes(real.contentType)
+    real.some(
+      (r) => r.size > MAX_FILE_BYTES || !(ACCEPTED_TYPES as readonly string[]).includes(r.contentType),
+    )
   ) {
     await discard();
     return Response.json({ error: "This file type or size is not allowed." }, { status: 400 });
   }
+  const verified = files.map((f, i) => ({
+    ...f,
+    pathname: real[i].pathname,
+    mimeType: real[i].contentType,
+    sizeBytes: real[i].size,
+  }));
+  const totalBytes = real.reduce((n, r) => n + r.size, 0);
 
-  const quota = await hit(db, `bytes:${ip}`, LIMITS.bytesPerIpPerDay, DAY, real.size);
+  const quota = await hit(db, `bytes:${ip}`, LIMITS.bytesPerIpPerDay, DAY, totalBytes);
   if (!quota.ok) {
     await discard();
     return tooMany(quota.retryAfter, "Daily upload limit reached for your connection. Try again tomorrow.");
@@ -96,12 +105,8 @@ export async function POST(request: Request) {
   await db.collection("printRequests").insertOne({
     token,
     customer,
-    file: {
-      ...file,
-      pathname: real.pathname,
-      mimeType: real.contentType,
-      sizeBytes: real.size,
-    },
+    file: verified[0],
+    backFile: verified[1] ?? null,
     options,
     status: "pending",
     rejectReason: null,

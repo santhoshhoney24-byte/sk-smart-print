@@ -1,18 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { upload, uploadPresigned } from "@vercel/blob/client";
 import PrintPreview from "@/components/PrintPreview";
-import { loadDocument, type LoadedDocument } from "@/lib/loadDocument";
+import UploadZone from "@/components/UploadZone";
+import { buildLayout } from "@/lib/layout";
 import {
-  ACCEPTED_TYPES,
   DEFAULT_OPTIONS,
-  MAX_FILE_BYTES,
-  PAPER_SIZES,
-  parsePageRange,
+  PAPER_BY_TYPE,
+  PAPER_LABEL,
+  PASSPORT_COUNTS,
+  PRINT_TYPES,
+  PRINT_TYPE_INFO,
+  typeDefaults,
   type PrintOptions,
+  type PrintType,
 } from "@/lib/options";
+import { useFileDoc } from "@/lib/useFileDoc";
 
 const label = "mb-1.5 block text-xs font-bold text-slate-600";
 const field =
@@ -31,12 +36,10 @@ function StepTitle({ n, children }: { n: number; children: React.ReactNode }) {
 
 export default function UploadForm() {
   const router = useRouter();
+  const main = useFileDoc();
+  const back = useFileDoc();
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [doc, setDoc] = useState<LoadedDocument | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
   const [options, setOptions] = useState<PrintOptions>(DEFAULT_OPTIONS);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -46,7 +49,6 @@ export default function UploadForm() {
   });
   const [blobMode, setBlobMode] = useState<"token" | "presigned">("token");
   const [website, setWebsite] = useState(""); // honeypot
-  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     fetch("/api/status", { cache: "no-store" })
@@ -62,84 +64,62 @@ export default function UploadForm() {
   const set = <K extends keyof PrintOptions>(key: K, value: PrintOptions[K]) =>
     setOptions((o) => ({ ...o, [key]: value }));
 
-  // Render the chosen file into page images for the preview.
-  useEffect(() => {
-    if (!file) return;
-    const signal = { cancelled: false };
-    let loaded: LoadedDocument | null = null;
-    loadDocument(file, { signal })
-      .then((d) => {
-        if (signal.cancelled) return d.dispose();
-        loaded = d;
-        setDoc(d);
-      })
-      .catch(() => {
-        if (!signal.cancelled) {
-          setFileError("Could not read this file. Is it a valid PDF or image?");
-          setFile(null);
-          setDoc(null);
-        }
-      })
-      .finally(() => !signal.cancelled && setLoading(false));
-    return () => {
-      signal.cancelled = true;
-      loaded?.dispose();
-    };
-  }, [file]);
-
-  function onPick(f: File | undefined) {
-    setFileError(null);
-    setDoc(null);
-    if (!f) return setFile(null);
-    if (!(ACCEPTED_TYPES as readonly string[]).includes(f.type)) {
-      return setFileError("Only PDF, JPG, PNG or WEBP files are supported.");
-    }
-    if (f.size > MAX_FILE_BYTES) {
-      return setFileError(`File is too large (max ${MAX_FILE_BYTES / 1024 / 1024} MB).`);
-    }
-    setLoading(true);
-    setFile(f);
+  function selectType(type: PrintType) {
+    setOptions((o) => ({ ...o, ...typeDefaults(type) }));
+    if (!typeDefaults(type).frontBack) back.clear();
   }
 
-  const rangeCheck = doc ? parsePageRange(options.pageRange, doc.pages.length) : null;
-  const rangeError = rangeCheck && "error" in rangeCheck ? rangeCheck.error : null;
+  function toggleFrontBack(on: boolean) {
+    set("frontBack", on);
+    if (!on) back.clear();
+  }
+
+  const type = options.printType;
+  const isDoc = type === "document";
+  const plainDoc = isDoc && !options.frontBack;
+  const docs = useMemo(() => ({ main: main.doc, back: options.frontBack ? back.doc : null }), [main.doc, back.doc, options.frontBack]);
+
+  const layout = useMemo(() => (main.doc ? buildLayout(docs, options) : null), [docs, options, main.doc]);
+  // Show layout problems (bad page range) but not "upload the back side" while the customer is still choosing files.
+  const layoutError = layout && "error" in layout && !/back side/i.test(layout.error) ? layout.error : null;
+
+  const loading = main.loading || back.loading;
+  const filesReady = !!main.doc && (!options.frontBack || !!back.doc);
   const canSubmit =
     intake.accepting &&
-    !!doc &&
+    filesReady &&
     !loading &&
     !submitting &&
-    !rangeError &&
+    !layoutError &&
     name.trim().length >= 2 &&
     phone.trim().length >= 7;
 
+  async function uploadOne(file: File) {
+    const doUpload = blobMode === "presigned" ? uploadPresigned : upload;
+    const blob = await doUpload(file.name, file, { access: "private", handleUploadUrl: "/api/upload" });
+    return {
+      url: blob.url,
+      pathname: blob.pathname,
+      originalName: file.name,
+      mimeType: file.type,
+      sizeBytes: file.size,
+      pageCount: file.type === "application/pdf" ? (file === main.file ? main.doc?.pages.length : back.doc?.pages.length) ?? null : null,
+    };
+  }
+
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!file || !doc || !canSubmit) return;
+    if (!main.file || !canSubmit) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const doUpload = blobMode === "presigned" ? uploadPresigned : upload;
-      const blob = await doUpload(file.name, file, {
-        access: "private",
-        handleUploadUrl: "/api/upload",
-      });
+      const file = await uploadOne(main.file);
+      const backFile = options.frontBack && back.file ? await uploadOne(back.file) : null;
 
       const res = await fetch("/api/requests", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          website,
-          customer: { name, phone },
-          file: {
-            url: blob.url,
-            pathname: blob.pathname,
-            originalName: file.name,
-            mimeType: file.type,
-            sizeBytes: file.size,
-            pageCount: file.type === "application/pdf" ? doc.pages.length : null,
-          },
-          options,
-        }),
+        body: JSON.stringify({ website, customer: { name, phone }, file, backFile, options }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Could not send your request");
@@ -150,7 +130,8 @@ export default function UploadForm() {
     }
   }
 
-  const isPdf = file?.type === "application/pdf";
+  const isPdf = main.file?.type === "application/pdf";
+  const showBadge = layout && !("error" in layout);
 
   return (
     <section className="mx-auto max-w-2xl">
@@ -159,15 +140,11 @@ export default function UploadForm() {
         <div className="flex items-start justify-between gap-3">
           <div>
             <span className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-gold/40 bg-gold/20 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-gold">
-              <span
-                className={`live-dot h-2 w-2 rounded-full ${intake.accepting ? "bg-emerald-400" : "bg-red-400"}`}
-              ></span>
+              <span className={`live-dot h-2 w-2 rounded-full ${intake.accepting ? "bg-emerald-400" : "bg-red-400"}`}></span>
               {intake.accepting ? "Online Upload Active" : "Uploads Paused"}
             </span>
             <h2 className="text-xl font-extrabold leading-tight sm:text-2xl">SK SERVICE CENTRE</h2>
-            <p className="mt-1 text-sm font-semibold text-gold sm:text-base">
-              ஆவணங்களை எளிதாக பதிவேற்றம் செய்யவும்
-            </p>
+            <p className="mt-1 text-sm font-semibold text-gold sm:text-base">ஆவணங்களை எளிதாக பதிவேற்றம் செய்யவும்</p>
             <p className="mt-1.5 text-xs text-slate-300">
               <i className="fa-solid fa-location-dot mr-1 text-gold"></i>
               Peravurani Main Road, அத்தாணி, Aranthangi Taluk, Pudukkottai Dist.
@@ -198,144 +175,180 @@ export default function UploadForm() {
           className="absolute -left-[9999px] h-0 w-0 opacity-0"
         />
 
-        {/* Step 1: Upload */}
-        <div className="border-b border-slate-100 bg-slate-50/60 p-4 sm:p-5">
-          <StepTitle n={1}>Upload File / பதிவேற்றம் செய்யவும்</StepTitle>
-          <label
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              onPick(e.dataTransfer.files[0]);
-            }}
-            className="block cursor-pointer rounded-2xl border-2 border-dashed border-royal/50 bg-white p-6 text-center transition hover:bg-blue-50/50"
-          >
-            <input
-              ref={inputRef}
-              type="file"
-              className="hidden"
-              accept={ACCEPTED_TYPES.join(",")}
-              onChange={(e) => onPick(e.target.files?.[0])}
-            />
-            <div
-              className={`mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full ${
-                file ? "bg-emerald-100 text-emerald-600" : "bg-blue-100 text-royal"
-              }`}
-            >
-              <i className={`fa-solid ${file ? "fa-file-circle-check" : "fa-cloud-arrow-up"} text-2xl`}></i>
-            </div>
-            <p className="break-all text-sm font-bold text-navy">
-              {file ? file.name : "Tap to Upload Document / Photo"}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              {file
-                ? `${(file.size / 1024 / 1024).toFixed(2)} MB${doc ? ` • ${doc.pages.length} page${doc.pages.length === 1 ? "" : "s"}` : ""} • tap to change`
-                : "PDF, JPG, PNG, WEBP supported • up to 25 MB"}
-            </p>
-          </label>
-          {fileError && <p className="mt-2 text-sm font-semibold text-red-600">{fileError}</p>}
+        {/* Step 1: Print type */}
+        <div className="border-b border-slate-100 p-4 sm:p-5">
+          <StepTitle n={1}>Select Print Type / பிரிண்ட் வகையைத் தேர்ந்தெடுக்கவும்</StepTitle>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {PRINT_TYPES.map((t) => {
+              const info = PRINT_TYPE_INFO[t];
+              const active = type === t;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => selectType(t)}
+                  className={`rounded-xl border-2 p-3 text-center transition ${
+                    active
+                      ? "border-royal bg-blue-50 text-royal shadow-sm"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-royal"
+                  }`}
+                >
+                  <i className={`fa-solid ${info.icon} mb-1.5 text-2xl`}></i>
+                  <div className="text-xs font-bold sm:text-sm">{info.label}</div>
+                  <div className={`mt-0.5 text-[10px] ${active ? "text-slate-600" : "text-slate-500"}`}>{info.tamil}</div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Step 2: Print settings */}
+        {/* Step 2: Upload */}
+        <div className="border-b border-slate-100 bg-slate-50/60 p-4 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-royal text-xs font-bold text-white">2</span>
+              <h3 className="text-sm font-bold text-navy sm:text-base">Upload File / பதிவேற்றம் செய்யவும்</h3>
+            </div>
+            {(type === "document" || type === "idcard") && (
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 shadow-sm">
+                <input
+                  type="checkbox"
+                  checked={options.frontBack}
+                  onChange={(e) => toggleFrontBack(e.target.checked)}
+                  className="h-4 w-4 rounded accent-royal"
+                />
+                <span className="text-xs font-bold text-navy">Front &amp; Back / முன் &amp; பின்</span>
+              </label>
+            )}
+          </div>
+
+          {options.frontBack ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <UploadZone slot={main} compact tone="royal" icon="fa-address-card"
+                title="Front Side / முன்பக்கம்" hint="Tap to select front image/PDF" />
+              <UploadZone slot={back} compact tone="gold" icon="fa-credit-card"
+                title="Back Side / பின்பக்கம்" hint="Tap to select back image/PDF" />
+            </div>
+          ) : (
+            <UploadZone slot={main} tone="royal" icon="fa-cloud-arrow-up"
+              title="Tap to Upload Document / Photo" hint="PDF, JPG, PNG, WEBP supported • up to 25 MB" />
+          )}
+          <p className="mt-2 flex items-center gap-1 text-[11px] text-slate-500">
+            <i className="fa-solid fa-circle-info text-royal"></i>
+            <span>Tip: For Aadhaar / PAN / Voter ID, select &quot;ID Card&quot; for auto Front &amp; Back layout.</span>
+          </p>
+        </div>
+
+        {/* Step 3: Print settings */}
         <div className="border-b border-slate-100 p-4 sm:p-5">
-          <StepTitle n={2}>Print Settings / பிரிண்ட் அமைப்புகள்</StepTitle>
+          <StepTitle n={3}>Print Settings / பிரிண்ட் அமைப்புகள்</StepTitle>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <span className={label}>Color Mode / நிறம்</span>
               <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => set("colorMode", "bw")}
+                <button type="button" onClick={() => set("colorMode", "bw")}
                   className={`flex items-center justify-center gap-1.5 rounded-xl border-2 px-3 py-2.5 text-xs font-bold transition ${
-                    options.colorMode === "bw"
-                      ? "border-navy bg-navy text-white"
-                      : "border-slate-200 bg-white text-slate-700"
-                  }`}
-                >
+                    options.colorMode === "bw" ? "border-navy bg-navy text-white" : "border-slate-200 bg-white text-slate-700"
+                  }`}>
                   <i className="fa-solid fa-circle-half-stroke"></i> Black &amp; White
                 </button>
-                <button
-                  type="button"
-                  onClick={() => set("colorMode", "color")}
+                <button type="button" onClick={() => set("colorMode", "color")}
                   className={`flex items-center justify-center gap-1.5 rounded-xl border-2 px-3 py-2.5 text-xs font-bold transition ${
-                    options.colorMode === "color"
-                      ? "border-navy bg-navy text-white"
-                      : "border-slate-200 bg-white text-slate-700"
-                  }`}
-                >
+                    options.colorMode === "color" ? "border-royal bg-royal text-white" : "border-slate-200 bg-white text-slate-700"
+                  }`}>
                   <i className="fa-solid fa-palette text-pink-500"></i> Color Print
                 </button>
               </div>
             </div>
 
-            <div>
-              <label className={label} htmlFor="paper">Paper Size / தாள் அளவு</label>
-              <select id="paper" className={field} value={options.paperSize}
-                onChange={(e) => set("paperSize", e.target.value as PrintOptions["paperSize"])}>
-                {Object.entries(PAPER_SIZES).map(([k, v]) => (
-                  <option key={k} value={k}>{v.label}</option>
-                ))}
-              </select>
-            </div>
+            {type === "passport" ? (
+              <div>
+                <label className={label} htmlFor="pack">Passport Photo Pack / எண்ணிக்கை</label>
+                <select id="pack" className={field} value={options.passportCount}
+                  onChange={(e) => set("passportCount", Number(e.target.value) as PrintOptions["passportCount"])}>
+                  {PASSPORT_COUNTS.map((n) => (
+                    <option key={n} value={n}>Set of {n} Photos</option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label className={label} htmlFor="paper">{PAPER_LABEL[type]}</label>
+                <select id="paper" className={field} value={options.paperSize}
+                  onChange={(e) => set("paperSize", e.target.value as PrintOptions["paperSize"])}>
+                  {PAPER_BY_TYPE[type].map((p) => (
+                    <option key={p.value} value={p.value}>{p.label}</option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <span className={label}>Copies / நகல்கள்</span>
               <div className="flex items-center overflow-hidden rounded-xl border-2 border-slate-200 bg-white">
-                <button type="button" aria-label="Fewer copies"
-                  onClick={() => set("copies", Math.max(1, options.copies - 1))}
+                <button type="button" aria-label="Fewer copies" onClick={() => set("copies", Math.max(1, options.copies - 1))}
                   className="h-10 w-11 bg-slate-100 text-lg font-extrabold text-navy transition hover:bg-slate-200">−</button>
                 <input type="number" min={1} max={99} aria-label="Copies" value={options.copies}
                   onChange={(e) => set("copies", Math.min(99, Math.max(1, Math.floor(Number(e.target.value)) || 1)))}
                   className="min-w-0 flex-1 text-center text-base font-extrabold text-navy focus:outline-none" />
-                <button type="button" aria-label="More copies"
-                  onClick={() => set("copies", Math.min(99, options.copies + 1))}
+                <button type="button" aria-label="More copies" onClick={() => set("copies", Math.min(99, options.copies + 1))}
                   className="h-10 w-11 bg-slate-100 text-lg font-extrabold text-navy transition hover:bg-slate-200">+</button>
               </div>
             </div>
 
-            <div>
-              <label className={label} htmlFor="orientation">Orientation</label>
-              <select id="orientation" className={field} value={options.orientation}
-                onChange={(e) => set("orientation", e.target.value as PrintOptions["orientation"])}>
-                <option value="auto">Automatic</option>
-                <option value="portrait">Portrait</option>
-                <option value="landscape">Landscape</option>
-              </select>
-            </div>
+            {type !== "passport" && (
+              <div>
+                <label className={label} htmlFor="orientation">Orientation</label>
+                <select id="orientation" className={field} value={options.orientation}
+                  onChange={(e) => set("orientation", e.target.value as PrintOptions["orientation"])}>
+                  <option value="auto">Automatic</option>
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </div>
+            )}
 
-            <div>
-              <label className={label} htmlFor="sides">Sides</label>
-              <select id="sides" className={field} value={options.sides}
-                onChange={(e) => set("sides", e.target.value as PrintOptions["sides"])}>
-                <option value="single">Single-sided</option>
-                <option value="double">Double-sided</option>
-              </select>
-            </div>
+            {plainDoc && (
+              <>
+                <div>
+                  <label className={label} htmlFor="sides">Sides</label>
+                  <select id="sides" className={field} value={options.sides}
+                    onChange={(e) => set("sides", e.target.value as PrintOptions["sides"])}>
+                    <option value="single">Single-sided</option>
+                    <option value="double">Double-sided</option>
+                  </select>
+                </div>
+                <div>
+                  <label className={label} htmlFor="pps">Pages per Sheet</label>
+                  <select id="pps" className={field} value={options.pagesPerSheet}
+                    onChange={(e) => set("pagesPerSheet", Number(e.target.value) as PrintOptions["pagesPerSheet"])}>
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                    <option value={4}>4</option>
+                  </select>
+                </div>
+              </>
+            )}
 
-            <div>
-              <label className={label} htmlFor="pps">Pages per Sheet</label>
-              <select id="pps" className={field} value={options.pagesPerSheet}
-                onChange={(e) => set("pagesPerSheet", Number(e.target.value) as PrintOptions["pagesPerSheet"])}>
-                <option value={1}>1</option>
-                <option value={2}>2</option>
-                <option value={4}>4</option>
-              </select>
-            </div>
+            {type !== "passport" && (
+              <div>
+                <label className={label} htmlFor="fit">Scaling</label>
+                <select id="fit" className={field} value={options.fit}
+                  onChange={(e) => set("fit", e.target.value as PrintOptions["fit"])}>
+                  <option value="fit">Fit to page</option>
+                  <option value="actual">Fill page (crop edges)</option>
+                </select>
+              </div>
+            )}
 
-            <div>
-              <label className={label} htmlFor="fit">Scaling</label>
-              <select id="fit" className={field} value={options.fit}
-                onChange={(e) => set("fit", e.target.value as PrintOptions["fit"])}>
-                <option value="fit">Fit to page</option>
-                <option value="actual">Fill page (crop edges)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className={label} htmlFor="range">Pages (Optional)</label>
-              <input id="range" className={field} placeholder="e.g. 1-3, 5" value={options.pageRange ?? ""}
-                onChange={(e) => set("pageRange", e.target.value || null)} disabled={!isPdf} />
-            </div>
+            {plainDoc && (
+              <div>
+                <label className={label} htmlFor="range">Pages (Optional)</label>
+                <input id="range" className={field} placeholder="e.g. 1-3, 5" value={options.pageRange ?? ""}
+                  onChange={(e) => set("pageRange", e.target.value || null)} disabled={!isPdf} />
+              </div>
+            )}
 
             <div className="sm:col-span-2">
               <label className={label} htmlFor="notes">Notes (Optional) / குறிப்பு</label>
@@ -354,7 +367,7 @@ export default function UploadForm() {
                 placeholder="e.g., 98765 43210" inputMode="tel" autoComplete="tel" required />
             </div>
           </div>
-          {rangeError && <p className="mt-3 text-sm font-semibold text-red-600">{rangeError}</p>}
+          {layoutError && <p className="mt-3 text-sm font-semibold text-red-600">{layoutError}</p>}
         </div>
 
         {/* Preview */}
@@ -363,36 +376,34 @@ export default function UploadForm() {
             <span className="text-xs font-bold uppercase text-slate-600">
               <i className="fa-solid fa-eye mr-1 text-royal"></i> Print Layout Preview
             </span>
-            {doc && (
-              <span className="rounded bg-royal/10 px-2 py-0.5 text-[11px] font-bold text-royal">
-                {options.pagesPerSheet === 1 ? "Single Page" : `${options.pagesPerSheet} per sheet`}
-              </span>
+            {showBadge && (
+              <span className="rounded bg-royal/10 px-2 py-0.5 text-[11px] font-bold text-royal">{layout.badge}</span>
             )}
           </div>
           <div className="min-h-[160px] rounded-xl border-2 border-slate-300 bg-white p-4 shadow-inner">
             {loading && <p className="py-10 text-center text-sm text-slate-500">Preparing preview…</p>}
-            {!loading && !doc && (
+            {!loading && !main.doc && (
               <div className="py-8 text-center text-slate-400">
                 <i className="fa-solid fa-image mb-2 text-3xl"></i>
                 <p className="text-sm font-semibold">Upload a file to see how it will be printed.</p>
               </div>
             )}
-            {doc && <PrintPreview doc={doc} options={options} />}
+            {!loading && main.doc && options.frontBack && !back.doc && (
+              <p className="mb-3 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-900">
+                Now upload the back side to see the full layout.
+              </p>
+            )}
+            {!loading && main.doc && (!options.frontBack || back.doc) && <PrintPreview docs={docs} options={options} />}
           </div>
         </div>
 
         {/* Submit */}
         <div className="bg-slate-50 p-4 sm:p-5">
           {submitError && (
-            <p className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">
-              {submitError}
-            </p>
+            <p className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">{submitError}</p>
           )}
-          <button
-            type="submit"
-            disabled={!canSubmit}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-gradient-to-r from-gold via-amber-400 to-gold px-6 py-3.5 text-base font-extrabold text-navy shadow-lg transition hover:brightness-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 sm:text-lg"
-          >
+          <button type="submit" disabled={!canSubmit}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-gradient-to-r from-gold via-amber-400 to-gold px-6 py-3.5 text-base font-extrabold text-navy shadow-lg transition hover:brightness-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 sm:text-lg">
             <i className={`fa-solid ${submitting ? "fa-spinner fa-spin" : "fa-paper-plane"}`}></i>
             <span>{submitting ? "Sending…" : "OK & Send to Print / பிரிண்ட் அனுப்பவும்"}</span>
           </button>

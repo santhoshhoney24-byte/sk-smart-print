@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import IntakeCard from "@/components/IntakeCard";
 import StatusBadge from "@/components/StatusBadge";
+import { PRINT_TYPE_INFO, PAPER_SIZES, withDefaults } from "@/lib/options";
 import type { PrintRequestDTO, RequestStatus } from "@/lib/types";
 
 type Counts = { pending: number; accepted: number; printed: number; rejected: number; printedToday: number; total: number };
@@ -134,7 +135,7 @@ export default function AdminList() {
               <tr className="border-b border-slate-200 bg-slate-100 text-xs font-bold uppercase text-slate-600">
                 <th className="px-4 py-3">Token</th>
                 <th className="px-4 py-3">Customer</th>
-                <th className="px-4 py-3">File</th>
+                <th className="px-4 py-3">Print Type</th>
                 <th className="px-4 py-3">Size / Mode</th>
                 <th className="px-4 py-3">Copies</th>
                 <th className="px-4 py-3">Status</th>
@@ -142,7 +143,10 @@ export default function AdminList() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {items?.map((r) => (
+              {items?.map((r) => {
+                const o = withDefaults(r.options);
+                const info = PRINT_TYPE_INFO[o.printType];
+                return (
                 <tr key={r._id} className="transition hover:bg-blue-50/40">
                   <td className="px-4 py-3 font-extrabold text-royal">{r.token}</td>
                   <td className="px-4 py-3">
@@ -151,18 +155,21 @@ export default function AdminList() {
                       {r.customer.phone} • {new Date(r.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
                     </div>
                   </td>
-                  <td className="max-w-[200px] truncate px-4 py-3 font-semibold text-slate-700">{r.file.originalName}</td>
+                  <td className="max-w-[220px] px-4 py-3">
+                    <div className="font-semibold text-slate-700">{info.label}{o.frontBack ? " (Front & Back)" : ""}</div>
+                    <div className="truncate text-[11px] text-slate-500">{r.file.originalName}</div>
+                  </td>
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded px-2 py-0.5 text-[11px] font-bold ${r.options.colorMode === "color" ? "bg-pink-100 text-pink-700" : "bg-slate-200 text-slate-800"}`}>
-                        {r.options.colorMode === "color" ? "Color" : "B&W"}
+                      <span className={`rounded px-2 py-0.5 text-[11px] font-bold ${o.colorMode === "color" ? "bg-pink-100 text-pink-700" : "bg-slate-200 text-slate-800"}`}>
+                        {o.colorMode === "color" ? "Color" : "B&W"}
                       </span>
                       <span className="text-xs font-medium text-slate-600">
-                        {r.options.paperSize}{r.options.sides === "double" ? " • 2-sided" : ""}
+                        {o.printType === "passport" ? `Set of ${o.passportCount}` : PAPER_SIZES[o.paperSize].label}{o.printType === "document" && !o.frontBack && o.sides === "double" ? " • 2-sided" : ""}
                       </span>
                     </div>
                   </td>
-                  <td className="px-4 py-3 font-extrabold text-navy">{r.options.copies}</td>
+                  <td className="px-4 py-3 font-extrabold text-navy">{o.copies}</td>
                   <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
                   <td className="px-4 py-3 text-right">
                     <Link
@@ -173,7 +180,8 @@ export default function AdminList() {
                     </Link>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

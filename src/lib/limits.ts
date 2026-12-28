@@ -6,7 +6,7 @@ const n = (name: string, fallback: number) => {
 /** All abuse limits in one place. Override any of them with environment variables. */
 export const LIMITS = {
   // Upload tokens (each file upload needs one)
-  uploadTokensPerIpPerHour: n("LIMIT_UPLOADS_PER_IP_HOUR", 10),
+  uploadTokensPerIpPerHour: n("LIMIT_UPLOADS_PER_IP_HOUR", 20),
   // Print requests
   requestsPerIpPerHour: n("LIMIT_REQUESTS_PER_IP_HOUR", 5),
   requestsPerIpPerDay: n("LIMIT_REQUESTS_PER_IP_DAY", 20),

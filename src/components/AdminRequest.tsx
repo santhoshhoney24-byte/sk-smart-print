@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import PrintArea from "@/components/PrintArea";
 import PrintPreview from "@/components/PrintPreview";
 import StatusBadge from "@/components/StatusBadge";
 import { loadDocument, type LoadedDocument } from "@/lib/loadDocument";
+import { PAPER_SIZES, PRINT_TYPE_INFO, withDefaults } from "@/lib/options";
 import type { PrintRequestDTO, RequestStatus } from "@/lib/types";
 
 
@@ -15,6 +16,7 @@ export default function AdminRequest() {
   const router = useRouter();
   const [req, setReq] = useState<PrintRequestDTO | null>(null);
   const [doc, setDoc] = useState<LoadedDocument | null>(null);
+  const [backDoc, setBackDoc] = useState<LoadedDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [docError, setDocError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -24,7 +26,7 @@ export default function AdminRequest() {
   // Load the request, then its file (via our authenticated-by-server route).
   useEffect(() => {
     const signal = { cancelled: false };
-    let loaded: LoadedDocument | null = null;
+    const loaded: LoadedDocument[] = [];
     (async () => {
       try {
         const res = await fetch(`/api/admin/requests/${id}`, { cache: "no-store" });
@@ -33,14 +35,22 @@ export default function AdminRequest() {
         if (signal.cancelled) return;
         setReq(data);
 
-        const fileRes = await fetch(`/api/admin/requests/${id}/file`, { cache: "no-store" });
-        if (!fileRes.ok) throw new Error("The uploaded file is no longer available");
-        const file = new File([await fileRes.blob()], data.file.originalName, { type: data.file.mimeType });
-        // Higher resolution than the customer preview: this is what gets printed.
-        const d = await loadDocument(file, { scale: 2, signal });
+        const loadFile = async (side: "front" | "back", meta: PrintRequestDTO["file"]) => {
+          const res = await fetch(`/api/admin/requests/${id}/file${side === "back" ? "?side=back" : ""}`, { cache: "no-store" });
+          if (!res.ok) throw new Error("The uploaded file is no longer available");
+          const file = new File([await res.blob()], meta.originalName, { type: meta.mimeType });
+          // Higher resolution than the customer preview: this is what gets printed.
+          return loadDocument(file, { scale: 2, signal });
+        };
+
+        const d = await loadFile("front", data.file);
         if (signal.cancelled) return d.dispose();
-        loaded = d;
+        loaded.push(d);
+        const bd = data.backFile ? await loadFile("back", data.backFile) : null;
+        if (bd) loaded.push(bd);
+        if (signal.cancelled) return loaded.forEach((x) => x.dispose());
         setDoc(d);
+        setBackDoc(bd);
       } catch (e) {
         if (!signal.cancelled) {
           const msg = e instanceof Error ? e.message : "Failed to load";
@@ -51,9 +61,11 @@ export default function AdminRequest() {
     })();
     return () => {
       signal.cancelled = true;
-      loaded?.dispose();
+      loaded.forEach((x) => x.dispose());
     };
   }, [id]);
+
+  const docs = useMemo(() => ({ main: doc, back: backDoc }), [doc, backDoc]);
 
   const setStatus = useCallback(
     async (status: RequestStatus, rejectReason?: string) => {
@@ -115,12 +127,16 @@ export default function AdminRequest() {
     return <p className="text-sm text-slate-500">{error ?? "Loading…"}</p>;
   }
 
-  const o = req.options;
+  const o = withDefaults(req.options);
+  const typeInfo = PRINT_TYPE_INFO[o.printType];
+  const paperLabel = o.printType === "passport" ? `Set of ${o.passportCount} photos` : PAPER_SIZES[o.paperSize].label;
+  const plainDoc = o.printType === "document" && !o.frontBack;
   const checklist = [
     "Choose your printer",
+    `Paper size: ${paperLabel} (the page already requests it${o.printType === "photo" || o.printType === "idcard" ? " - load matching paper" : ""})`,
     `Copies: leave at 1 (${o.copies} ${o.copies === 1 ? "copy is" : "copies are"} already in the document)`,
-    `Margins: None · Scale: 100% (paper ${o.paperSize} is already set by the page)`,
-    o.sides === "double" ? "Two-sided: ON (long-edge)" : "Two-sided: OFF",
+    "Margins: None - Scale: 100%",
+    ...(plainDoc ? [o.sides === "double" ? "Two-sided: ON (long-edge)" : "Two-sided: OFF"] : []),
     o.colorMode === "color" ? "Colour: Colour" : "Colour: Black & white is applied already",
   ];
 
@@ -155,13 +171,13 @@ export default function AdminRequest() {
               <i className="fa-solid fa-eye mr-1 text-royal"></i> Print Layout Preview
             </span>
             <span className="rounded bg-royal/10 px-2 py-0.5 text-[11px] font-bold text-royal">
-              {o.pagesPerSheet === 1 ? "Single Page" : `${o.pagesPerSheet} per sheet`}
+              {typeInfo.label}{o.frontBack ? " • Front & Back" : ""}
             </span>
           </div>
           <div className="min-h-[260px] flex-1 overflow-auto rounded-xl border-2 border-slate-300 bg-white p-4 shadow-inner">
             {!doc && !docError && <p className="py-16 text-center text-sm text-slate-500">Loading file…</p>}
             {docError && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{docError}</p>}
-            {doc && <PrintPreview doc={doc} options={o} />}
+            {doc && <PrintPreview docs={docs} options={o} />}
           </div>
         </div>
 
@@ -172,13 +188,19 @@ export default function AdminRequest() {
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
               <dt className="text-slate-500">Customer</dt><dd className="font-bold text-navy">{req.customer.name}</dd>
               <dt className="text-slate-500">Phone</dt><dd><a className="font-bold text-royal" href={`tel:${req.customer.phone}`}>{req.customer.phone}</a></dd>
-              <dt className="text-slate-500">File</dt><dd className="break-all font-semibold">{req.file.originalName} <span className="font-normal text-slate-500">({(req.file.sizeBytes / 1024 / 1024).toFixed(2)} MB{req.file.pageCount ? `, ${req.file.pageCount} pages` : ""})</span></dd>
+              <dt className="text-slate-500">Print type</dt><dd className="font-bold text-royal"><i className={`fa-solid ${typeInfo.icon} mr-1.5`}></i>{typeInfo.label}{o.frontBack ? " (Front & Back)" : ""}</dd>
+              <dt className="text-slate-500">{req.backFile ? "Front" : "File"}</dt><dd className="break-all font-semibold">{req.file.originalName} <span className="font-normal text-slate-500">({(req.file.sizeBytes / 1024 / 1024).toFixed(2)} MB{req.file.pageCount ? `, ${req.file.pageCount} pages` : ""})</span></dd>
+              {req.backFile && (<><dt className="text-slate-500">Back</dt><dd className="break-all font-semibold">{req.backFile.originalName} <span className="font-normal text-slate-500">({(req.backFile.sizeBytes / 1024 / 1024).toFixed(2)} MB)</span></dd></>)}
               <dt className="text-slate-500">Color</dt><dd><span className={`${sel} ${o.colorMode === "color" ? "bg-pink-100 text-pink-700" : "bg-slate-200 text-slate-800"}`}>{o.colorMode === "color" ? "Color" : "B&W"}</span></dd>
               <dt className="text-slate-500">Copies</dt><dd className="font-extrabold text-navy">{o.copies}</dd>
-              <dt className="text-slate-500">Paper</dt><dd className="font-semibold">{o.paperSize} • <span className="capitalize">{o.orientation}</span></dd>
-              <dt className="text-slate-500">Sides</dt><dd className="font-semibold">{o.sides === "double" ? "Double-sided" : "Single-sided"}</dd>
-              <dt className="text-slate-500">Layout</dt><dd className="font-semibold">{o.pagesPerSheet} per sheet • {o.fit === "fit" ? "Fit to page" : "Fill page"}</dd>
-              <dt className="text-slate-500">Pages</dt><dd className="font-semibold">{o.pageRange ?? "All"}</dd>
+              <dt className="text-slate-500">{o.printType === "passport" ? "Pack" : "Paper"}</dt><dd className="font-semibold">{paperLabel}{o.printType !== "passport" && <> • <span className="capitalize">{o.orientation}</span></>}</dd>
+              {plainDoc && (
+                <>
+                  <dt className="text-slate-500">Sides</dt><dd className="font-semibold">{o.sides === "double" ? "Double-sided" : "Single-sided"}</dd>
+                  <dt className="text-slate-500">Layout</dt><dd className="font-semibold">{o.pagesPerSheet} per sheet • {o.fit === "fit" ? "Fit to page" : "Fill page"}</dd>
+                  <dt className="text-slate-500">Pages</dt><dd className="font-semibold">{o.pageRange ?? "All"}</dd>
+                </>
+              )}
               {req.rejectReason && (<><dt className="text-slate-500">Reason</dt><dd className="font-semibold text-red-700">{req.rejectReason}</dd></>)}
             </dl>
             <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
@@ -266,7 +288,7 @@ export default function AdminRequest() {
         </div>
       </div>
 
-      {doc && <PrintArea doc={doc} options={o} />}
+      {doc && <PrintArea docs={docs} options={o} />}
     </div>
   );
 }

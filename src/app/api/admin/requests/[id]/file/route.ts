@@ -14,16 +14,20 @@ export async function GET(req: Request, ctx: RouteContext<"/api/admin/requests/[
   const db = await getDb();
   const doc = await db
     .collection("printRequests")
-    .findOne({ _id: new ObjectId(id) }, { projection: { file: 1 } });
+    .findOne({ _id: new ObjectId(id) }, { projection: { file: 1, backFile: 1 } });
   if (!doc) return new Response("Not found", { status: 404 });
 
-  const result = await get(doc.file.url, { access: "private" });
+  const wantBack = new URL(req.url).searchParams.get("side") === "back";
+  const file = wantBack ? doc.backFile : doc.file;
+  if (!file) return new Response("Not found", { status: 404 });
+
+  const result = await get(file.url, { access: "private" });
   if (!result || result.statusCode !== 200) return new Response("File missing", { status: 404 });
 
   return new Response(result.stream, {
     headers: {
-      "Content-Type": doc.file.mimeType,
-      "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(doc.file.originalName)}`,
+      "Content-Type": file.mimeType,
+      "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.originalName)}`,
       "Cache-Control": "private, no-store",
     },
   });

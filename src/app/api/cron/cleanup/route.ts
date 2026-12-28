@@ -3,6 +3,9 @@ import { connection } from "next/server";
 import { del, list } from "@vercel/blob";
 import { getDb } from "@/lib/mongodb";
 
+type FileRef = { url: string };
+const urlsOf = (d: { file: FileRef; backFile?: FileRef | null }) => [d.file.url, ...(d.backFile ? [d.backFile.url] : [])];
+
 const BATCH = 100;
 const MAX_ORPHAN_PAGES = 20; // bounds one run to 2,000 blobs examined
 const ORPHAN_MIN_AGE_MS = 24 * 60 * 60 * 1000; // never touch fresh uploads
@@ -28,20 +31,20 @@ export async function GET(request: Request) {
   if (!authorised(request)) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = await getDb();
-  const requests = db.collection<{ _id: unknown; file: { url: string } }>("printRequests");
+  const requests = db.collection<{ _id: unknown; file: FileRef; backFile?: FileRef | null }>("printRequests");
   const result = { expiredRequests: 0, orphanFiles: 0, failedDeletes: 0 };
 
   // 1. Expired requests. Delete the file first; keep the record if that fails
   //    so the next run retries instead of leaking the file.
   for (;;) {
     const batch = await requests
-      .find({ expiresAt: { $lt: new Date() } }, { projection: { "file.url": 1 } })
+      .find({ expiresAt: { $lt: new Date() } }, { projection: { "file.url": 1, "backFile.url": 1 } })
       .limit(BATCH)
       .toArray();
     if (batch.length === 0) break;
 
     try {
-      await del(batch.map((d) => d.file.url));
+      await del(batch.flatMap(urlsOf));
     } catch {
       result.failedDeletes += batch.length;
       break;
@@ -60,11 +63,14 @@ export async function GET(request: Request) {
     );
 
     if (old.length) {
-      const known = new Set(
-        (await requests.find({ "file.url": { $in: old.map((b) => b.url) } }, { projection: { "file.url": 1 } }).toArray()).map(
-          (d) => d.file.url,
-        ),
-      );
+      const urls = old.map((b) => b.url);
+      const refs = await requests
+        .find(
+          { $or: [{ "file.url": { $in: urls } }, { "backFile.url": { $in: urls } }] },
+          { projection: { "file.url": 1, "backFile.url": 1 } },
+        )
+        .toArray();
+      const known = new Set(refs.flatMap(urlsOf));
       const orphans = old.filter((b) => !known.has(b.url));
       if (orphans.length) {
         try {

@@ -21,7 +21,7 @@ export async function GET(req: Request, ctx: RouteContext<"/api/admin/requests/[
   const db = await getDb();
   const doc = await db
     .collection("printRequests")
-    .findOne({ _id }, { projection: { "file.url": 0 } });
+    .findOne({ _id }, { projection: { "file.url": 0, "backFile.url": 0 } });
   if (!doc) return Response.json({ error: "Not found" }, { status: 404 });
   return Response.json({ ...doc, _id: String(doc._id) });
 }
@@ -56,7 +56,7 @@ export async function DELETE(req: Request, ctx: RouteContext<"/api/admin/request
   const db = await getDb();
   const doc = await db.collection("printRequests").findOne({ _id });
   if (!doc) return Response.json({ error: "Not found" }, { status: 404 });
-  await del(doc.file.url).catch(() => {});
+  await del([doc.file.url, ...(doc.backFile ? [doc.backFile.url] : [])]).catch(() => {});
   await db.collection("printRequests").deleteOne({ _id });
   return Response.json({ ok: true });
 }
