@@ -1,4 +1,10 @@
-import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
+import { issueSignedToken } from "@vercel/blob";
+import {
+  handleUpload,
+  handleUploadPresigned,
+  type HandleUploadBody,
+  type HandleUploadPresignedBody,
+} from "@vercel/blob/client";
 import { clientIp } from "@/lib/ip";
 import { HOUR, LIMITS } from "@/lib/limits";
 import { getDb } from "@/lib/mongodb";
@@ -26,20 +32,34 @@ export async function POST(request: Request) {
     return tooMany(limited.retryAfter, "Too many uploads from your connection. Please try again later.");
   }
 
-  const body = (await request.json().catch(() => null)) as HandleUploadBody | null;
+  const body = (await request.json().catch(() => null)) as
+    | (HandleUploadBody & HandleUploadPresignedBody)
+    | null;
   if (!body) return Response.json({ error: "Invalid request" }, { status: 400 });
 
+  const constraints = {
+    allowedContentTypes: [...ACCEPTED_TYPES],
+    maximumSizeInBytes: MAX_FILE_BYTES,
+    validUntil: Date.now() + 10 * 60 * 1000,
+  };
+
   try {
-    const json = await handleUpload({
-      body,
-      request,
-      onBeforeGenerateToken: async () => ({
-        allowedContentTypes: [...ACCEPTED_TYPES],
-        maximumSizeInBytes: MAX_FILE_BYTES,
-        addRandomSuffix: true,
-        validUntil: Date.now() + 10 * 60 * 1000,
-      }),
-    });
+    // Classic store (BLOB_READ_WRITE_TOKEN) or the newer token-less store
+    // (BLOB_STORE_ID + OIDC, uploads via presigned URLs).
+    const json = process.env.BLOB_READ_WRITE_TOKEN
+      ? await handleUpload({
+          body,
+          request,
+          onBeforeGenerateToken: async () => ({ ...constraints, addRandomSuffix: true }),
+        })
+      : await handleUploadPresigned({
+          body,
+          request,
+          getSignedToken: async (pathname) => ({
+            token: await issueSignedToken({ pathname, operations: ["put"], ...constraints }),
+            urlOptions: { ...constraints, addRandomSuffix: true },
+          }),
+        });
     return Response.json(json);
   } catch (err) {
     return Response.json(

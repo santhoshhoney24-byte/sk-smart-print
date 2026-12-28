@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { upload } from "@vercel/blob/client";
+import { upload, uploadPresigned } from "@vercel/blob/client";
 import PrintPreview from "@/components/PrintPreview";
 import { loadDocument, type LoadedDocument } from "@/lib/loadDocument";
 import {
@@ -44,13 +44,18 @@ export default function UploadForm() {
     accepting: true,
     message: null,
   });
+  const [blobMode, setBlobMode] = useState<"token" | "presigned">("token");
   const [website, setWebsite] = useState(""); // honeypot
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     fetch("/api/status", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setIntake(d))
+      .then((d) => {
+        if (!d) return;
+        setIntake(d);
+        if (d.blobMode) setBlobMode(d.blobMode);
+      })
       .catch(() => {});
   }, []);
 
@@ -113,7 +118,8 @@ export default function UploadForm() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const blob = await upload(file.name, file, {
+      const doUpload = blobMode === "presigned" ? uploadPresigned : upload;
+      const blob = await doUpload(file.name, file, {
         access: "private",
         handleUploadUrl: "/api/upload",
       });

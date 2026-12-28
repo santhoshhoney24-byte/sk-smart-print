@@ -14,7 +14,7 @@ export async function GET(request: Request) {
 
   const intake = await getIntake(db);
   return Response.json(
-    { accepting: !intake.paused, message: intake.paused ? (intake.message ?? DEFAULT_PAUSE_MESSAGE) : null },
+    { accepting: !intake.paused, blobMode: process.env.BLOB_READ_WRITE_TOKEN ? "token" : "presigned", message: intake.paused ? (intake.message ?? DEFAULT_PAUSE_MESSAGE) : null },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
